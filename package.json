@@ -1,0 +1,16 @@
+{
+  "name": "livecommune",
+  "version": "1.0.0",
+  "private": true,
+  "description": "智慧社区配套预约管理系统",
+  "scripts": {
+    "install:all": "npm install && npm --prefix server install && npm --prefix client install",
+    "dev": "concurrently \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "start": "npm --prefix server start",
+    "build": "npm --prefix client run build && npm --prefix server run seed",
+    "seed": "npm --prefix server run seed"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}

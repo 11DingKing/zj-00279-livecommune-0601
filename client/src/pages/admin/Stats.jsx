@@ -1,0 +1,334 @@
+import React, { useEffect, useState } from "react";
+import dayjs from "dayjs";
+import api from "../../api.js";
+import { useApp } from "../../App.jsx";
+
+export default function AdminStats() {
+  const [overview, setOverview] = useState({});
+  const [byResource, setByResource] = useState([]);
+  const [trend, setTrend] = useState([]);
+  const [slotStats, setSlotStats] = useState([]);
+  const [selectedRes, setSelectedRes] = useState("");
+  const [selectedDate, setSelectedDate] = useState(
+    dayjs().format("YYYY-MM-DD"),
+  );
+  const { showToast } = useApp();
+
+  const fetchOverview = async () => {
+    try {
+      const { data } = await api.get("/stats/overview");
+      setOverview(data);
+    } catch (e) {
+      showToast(e.message, "error", "❌");
+    }
+  };
+
+  const fetchByRes = async () => {
+    try {
+      const { data } = await api.get("/stats/by-resource");
+      setByResource(data);
+      if (data.length && !selectedRes) setSelectedRes(String(data[0].id));
+    } catch (e) {
+      showToast(e.message, "error", "❌");
+    }
+  };
+
+  const fetchTrend = async () => {
+    try {
+      const { data } = await api.get("/stats/trend", { params: { days: 7 } });
+      setTrend(data);
+    } catch (e) {
+      showToast(e.message, "error", "❌");
+    }
+  };
+
+  const fetchSlot = async () => {
+    if (!selectedRes) return;
+    try {
+      const { data } = await api.get("/stats/by-slot", {
+        params: { resource_id: selectedRes, date: selectedDate },
+      });
+      setSlotStats(data);
+    } catch (e) {
+      showToast(e.message, "error", "❌");
+    }
+  };
+
+  useEffect(() => {
+    fetchOverview();
+    fetchByRes();
+    fetchTrend();
+  }, []);
+  useEffect(() => {
+    fetchSlot();
+  }, [selectedRes, selectedDate]);
+
+  const maxTrend = Math.max(1, ...trend.map((t) => t.total));
+  const maxByRes = Math.max(1, ...byResource.map((r) => r.total_bookings));
+
+  return (
+    <div>
+      <h1 className="page-title">📊 运营数据看板</h1>
+      <p className="page-subtitle">
+        实时掌握社区配套资源使用热度、预约率与爽约率
+      </p>
+
+      <div className="stat-cards">
+        <div className="stat-card">
+          <div className="val">{overview.totalUsers || 0}</div>
+          <div className="lab">社区住户总数</div>
+        </div>
+        <div className="stat-card">
+          <div className="val">{overview.totalResources || 0}</div>
+          <div className="lab">已上架资源数</div>
+        </div>
+        <div className="stat-card">
+          <div className="val" style={{ color: "#4f46e5" }}>
+            {overview.todayBookings || 0}
+          </div>
+          <div className="lab">今日新预约</div>
+          <div className="trend">↑ 持续流动中</div>
+        </div>
+        <div className="stat-card">
+          <div className="val" style={{ color: "#f59e0b" }}>
+            {overview.waitingCount || 0}
+          </div>
+          <div className="lab">候补队列人数</div>
+        </div>
+      </div>
+
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "1fr 1fr",
+          gap: 20,
+          marginBottom: 24,
+        }}
+      >
+        <div className="chart-wrap">
+          <h3 style={{ margin: "0 0 16px", fontSize: 15 }}>📈 近7日预约趋势</h3>
+          <div className="chart-row">
+            {trend.map((t) => (
+              <div key={t.date} className="chart-col">
+                <div
+                  className="chart-bar"
+                  style={{
+                    height: `${(t.total / maxTrend) * 140}px`,
+                    minHeight: 4,
+                  }}
+                >
+                  <span className="num">{t.total || ""}</span>
+                </div>
+                <span className="lab">{dayjs(t.date).format("MM/DD")}</span>
+                {t.no_show > 0 && (
+                  <span
+                    className="badge badge-red badge-sm"
+                    style={{ fontSize: 10 }}
+                  >
+                    爽约{t.no_show}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="chart-wrap">
+          <h3 style={{ margin: "0 0 16px", fontSize: 15 }}>
+            🔥 各资源热度排行（30天）
+          </h3>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {byResource.slice(0, 6).map((r) => (
+              <div key={r.id}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    fontSize: 13,
+                    marginBottom: 4,
+                  }}
+                >
+                  <span>
+                    {r.category_icon} {r.name}
+                    <span
+                      className="badge badge-blue"
+                      style={{ marginLeft: 6 }}
+                    >
+                      {r.total_bookings}单
+                    </span>
+                  </span>
+                  <span
+                    style={{
+                      color: r.no_show_rate > 10 ? "#ef4444" : "#6b7280",
+                    }}
+                  >
+                    爽约 {r.no_show_rate}%
+                  </span>
+                </div>
+                <div className="progress-bar">
+                  <div
+                    style={{
+                      width: `${(r.total_bookings / maxByRes) * 100}%`,
+                      background:
+                        r.no_show_rate > 10
+                          ? "linear-gradient(90deg,#f59e0b,#ef4444)"
+                          : "linear-gradient(90deg,#6366f1,#8b5cf6)",
+                    }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="chart-wrap">
+        <h3 style={{ margin: "0 0 16px", fontSize: 15 }}>
+          ⏱ 按时段分析（预约率 / 爽约率）
+        </h3>
+        <div className="toolbar">
+          <div style={{ minWidth: 240 }}>
+            <label className="label">选择资源</label>
+            <select
+              className="select"
+              value={selectedRes}
+              onChange={(e) => setSelectedRes(e.target.value)}
+            >
+              {byResource.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.category_icon} {r.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="label">选择日期</label>
+            <input
+              type="date"
+              className="input"
+              value={selectedDate}
+              onChange={(e) => setSelectedDate(e.target.value)}
+            />
+          </div>
+        </div>
+        {slotStats.length ? (
+          <table className="data">
+            <thead>
+              <tr>
+                <th>时段</th>
+                <th>容量</th>
+                <th>已订</th>
+                <th>剩余</th>
+                <th>预约率</th>
+                <th>到场</th>
+                <th>爽约</th>
+                <th>爽约率</th>
+              </tr>
+            </thead>
+            <tbody>
+              {slotStats.map((s) => (
+                <tr key={s.id}>
+                  <td>
+                    <b>
+                      {s.start_time} - {s.end_time}
+                    </b>
+                  </td>
+                  <td>{s.capacity}</td>
+                  <td>{s.booked}</td>
+                  <td>{s.capacity - s.booked}</td>
+                  <td>
+                    <div
+                      style={{ display: "flex", alignItems: "center", gap: 8 }}
+                    >
+                      <div className="progress-bar" style={{ width: 80 }}>
+                        <div
+                          style={{
+                            width: `${s.booking_rate}%`,
+                            background:
+                              s.booking_rate > 80
+                                ? "#ef4444"
+                                : s.booking_rate > 50
+                                  ? "#f59e0b"
+                                  : "#10b981",
+                          }}
+                        />
+                      </div>
+                      {s.booking_rate}%
+                    </div>
+                  </td>
+                  <td>{s.checked_in_slot}</td>
+                  <td
+                    style={{ color: s.no_show_in_slot ? "#ef4444" : "inherit" }}
+                  >
+                    {s.no_show_in_slot}
+                  </td>
+                  <td>
+                    <span
+                      className={`badge ${s.noshow_rate > 10 ? "badge-red" : s.noshow_rate > 5 ? "badge-yellow" : "badge-green"}`}
+                    >
+                      {s.noshow_rate}%
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <div className="empty">
+            <div className="icon">📭</div>该日期无时段数据
+          </div>
+        )}
+      </div>
+
+      <div className="chart-wrap" style={{ marginTop: 24 }}>
+        <h3 style={{ margin: "0 0 16px", fontSize: 15 }}>
+          🗂 30天完整使用明细
+        </h3>
+        <table className="data">
+          <thead>
+            <tr>
+              <th>资源</th>
+              <th>分类</th>
+              <th>总预约</th>
+              <th>已到场</th>
+              <th>爽约数</th>
+              <th>到场率</th>
+              <th>爽约率</th>
+            </tr>
+          </thead>
+          <tbody>
+            {byResource.map((r) => (
+              <tr key={r.id}>
+                <td>
+                  {r.category_icon} <b>{r.name}</b>
+                </td>
+                <td>
+                  <span className="badge badge-purple">{r.category_label}</span>
+                </td>
+                <td>{r.total_bookings}</td>
+                <td>{r.checked_in_count}</td>
+                <td style={{ color: r.no_show_count ? "#ef4444" : "inherit" }}>
+                  {r.no_show_count}
+                </td>
+                <td>
+                  <span
+                    className={`badge ${r.checkin_rate >= 80 ? "badge-green" : r.checkin_rate >= 60 ? "badge-yellow" : "badge-red"}`}
+                  >
+                    {r.checkin_rate}%
+                  </span>
+                </td>
+                <td>
+                  <span
+                    className={`badge ${r.no_show_rate > 10 ? "badge-red" : r.no_show_rate > 5 ? "badge-yellow" : "badge-green"}`}
+                  >
+                    {r.no_show_rate}%
+                  </span>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
