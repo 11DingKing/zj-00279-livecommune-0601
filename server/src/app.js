@@ -255,13 +255,12 @@ app.post("/api/bookings", (req, res) => {
           const wid = db
             .prepare(
               `INSERT INTO waitlist (user_id,resource_id,slot_id,booking_type,start_date,end_date,qty,position,status)
-             VALUES (?,?,?,?,'range',?,?,?,?,'waiting')`,
+             VALUES (?,?,?,'range',?,?,?,?, 'waiting')`,
             )
             .run(
               u.id,
               resource_id,
               null,
-              "range",
               start_date,
               end_date,
               quantity,
@@ -274,13 +273,12 @@ app.post("/api/bookings", (req, res) => {
       const bid = db
         .prepare(
           `INSERT INTO bookings (user_id,resource_id,slot_id,booking_type,start_date,end_date,qty,status)
-         VALUES (?,?,?,?,'range',?,?,?,?,'confirmed')`,
+         VALUES (?,?,?,'range',?,?,?, 'confirmed')`,
         )
         .run(
           u.id,
           resource_id,
           null,
-          "range",
           start_date,
           end_date,
           quantity,
@@ -302,16 +300,9 @@ app.post("/api/bookings", (req, res) => {
         const wid = db
           .prepare(
             `INSERT INTO waitlist (user_id,resource_id,slot_id,booking_type,start_date,end_date,qty,position,status)
-           VALUES (?,?,?,?,'slot',NULL,NULL,?,?,'waiting')`,
+           VALUES (?,?,?,'slot',NULL,NULL,?,?, 'waiting')`,
           )
-          .run(
-            u.id,
-            resource_id,
-            slot_id,
-            "slot",
-            quantity,
-            pos,
-          ).lastInsertRowid;
+          .run(u.id, resource_id, slot_id, quantity, pos).lastInsertRowid;
         return { waitlist: true, waitlistId: wid, position: pos };
       }
       throw new Error("时段已满");
@@ -319,9 +310,9 @@ app.post("/api/bookings", (req, res) => {
     const bid = db
       .prepare(
         `INSERT INTO bookings (user_id,resource_id,slot_id,booking_type,start_date,end_date,qty,status)
-       VALUES (?,?,?,?,'slot',NULL,NULL,?,?,'confirmed')`,
+       VALUES (?,?,?,'slot',NULL,NULL,?, 'confirmed')`,
       )
-      .run(u.id, resource_id, slot_id, "slot", quantity).lastInsertRowid;
+      .run(u.id, resource_id, slot_id, quantity).lastInsertRowid;
     db.prepare("UPDATE time_slots SET booked=booked+? WHERE id=?").run(
       quantity,
       slot_id,
@@ -392,8 +383,8 @@ app.post("/api/bookings/:id/noshow", (req, res) => {
       "UPDATE bookings SET status='no_show', no_show=1 WHERE id=?",
     ).run(b.id);
     db.prepare(
-      "INSERT INTO credit_logs (user_id,type,reason,points,booking_id) VALUES (?,?,'penalty','预约未到场',-1,?)",
-    ).run(b.user_id, "penalty", b.id);
+      "INSERT INTO credit_logs (user_id,type,reason,points,booking_id) VALUES (?,'penalty','预约未到场',-1,?)",
+    ).run(b.user_id, b.id);
     if (b.slot_id)
       db.prepare("UPDATE time_slots SET booked=MAX(0,booked-?) WHERE id=?").run(
         b.qty,
@@ -420,7 +411,7 @@ app.get("/api/bookings/mine", (req, res) => {
   const u = currentUser(req);
   const { status } = req.query;
   let q = `
-    SELECT b.*, r.name resource_name, r.category, r.category_label, r.category_icon,
+    SELECT b.*, r.name resource_name, r.category,
       ts.slot_date, ts.start_time, ts.end_time
     FROM bookings b
     JOIN resources r ON r.id=b.resource_id
