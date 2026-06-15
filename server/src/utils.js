@@ -345,6 +345,238 @@ const getHighLevelByResource = (
     .all(...highLevelKeys);
 };
 
+const checkExpiredGroupBookings = () => {
+  const now = dayjs().format("YYYY-MM-DD HH:mm:ss");
+  const expired = db
+    .prepare(
+      "SELECT * FROM group_bookings WHERE status='collecting' AND deadline<=?",
+    )
+    .all(now);
+  for (const g of expired) {
+    cancelGroupBooking(g.id, "拼场截止时间已到，人数未凑齐，自动取消");
+  }
+  return expired.length;
+};
+
+const confirmGroupBooking = (groupId) => {
+  const group = db
+    .prepare("SELECT * FROM group_bookings WHERE id=?")
+    .get(groupId);
+  if (!group || group.status !== "collecting") return null;
+  const members = db
+    .prepare("SELECT * FROM group_members WHERE group_id=? ORDER BY joined_at")
+    .all(groupId);
+  if (group.current_count < group.total_needed) return null;
+
+  const tx = db.transaction(() => {
+    let masterBookingId = null;
+    const ids = [];
+    for (const m of members) {
+      const bid = db
+        .prepare(
+          `INSERT INTO bookings (user_id,resource_id,slot_id,booking_type,start_date,end_date,qty,status,group_id,group_member_id)
+         VALUES (?,?,?,?,?,?,?, 'confirmed', ?, ?)`,
+        )
+        .run(
+          m.user_id,
+          group.resource_id,
+          group.slot_id,
+          group.booking_type,
+          group.start_date,
+          group.end_date,
+          m.qty,
+          group.id,
+          m.id,
+        ).lastInsertRowid;
+      db.prepare(
+        "UPDATE group_members SET booking_id=?, status='confirmed' WHERE id=?",
+      ).run(bid, m.id);
+      ids.push(bid);
+      if (m.is_initiator) masterBookingId = bid;
+    }
+    if (group.slot_id) {
+      const total = members.reduce((s, m) => s + m.qty, 0);
+      db.prepare("UPDATE time_slots SET booked=booked+? WHERE id=?").run(
+        total,
+        group.slot_id,
+      );
+    }
+    db.prepare(
+      `UPDATE group_bookings SET status='confirmed', confirmed_at=datetime('now','localtime'), master_booking_id=? WHERE id=?`,
+    ).run(masterBookingId, groupId);
+    return { masterBookingId, memberBookingIds: ids };
+  });
+  const result = tx();
+  console.log(
+    `[拼场成单] group#${groupId} -> booking#${result.masterBookingId}`,
+  );
+  return result;
+};
+
+const cancelGroupBooking = (groupId, reason = "拼场已取消") => {
+  const group = db
+    .prepare("SELECT * FROM group_bookings WHERE id=?")
+    .get(groupId);
+  if (!group || group.status === "cancelled" || group.status === "completed")
+    return false;
+
+  const tx = db.transaction(() => {
+    if (group.status === "confirmed") {
+      const members = db
+        .prepare("SELECT * FROM group_members WHERE group_id=?")
+        .all(groupId);
+      for (const m of members) {
+        if (m.booking_id) {
+          db.prepare(
+            `UPDATE bookings SET status='cancelled', cancelled_at=datetime('now','localtime') WHERE id=?`,
+          ).run(m.booking_id);
+        }
+      }
+      if (group.slot_id) {
+        const total = members.reduce((s, m) => s + m.qty, 0);
+        db.prepare(
+          "UPDATE time_slots SET booked=MAX(0,booked-?) WHERE id=?",
+        ).run(total, group.slot_id);
+      }
+    }
+    db.prepare(
+      `UPDATE group_bookings SET status='cancelled', cancelled_at=datetime('now','localtime') WHERE id=?`,
+    ).run(groupId);
+  });
+  tx();
+  if (group.slot_id) promoteWaitlist(group.slot_id);
+  else if (group.booking_type === "range")
+    promoteWaitlist(null, group.resource_id, {
+      start: group.start_date,
+      end: group.end_date,
+    });
+  console.log(`[拼场取消] group#${groupId} 原因:${reason}`);
+  return true;
+};
+
+const getGroupDetail = (groupId) => {
+  const g = db.prepare("SELECT * FROM group_bookings WHERE id=?").get(groupId);
+  if (!g) return null;
+  const members = db
+    .prepare(
+      `SELECT gm.*, u.name user_name, u.phone user_phone, u.room_no,
+       u.credit_level, l.name level_name, l.icon level_icon
+      FROM group_members gm
+      JOIN users u ON u.id=gm.user_id
+      LEFT JOIN credit_levels l ON l.level_key=u.credit_level
+      WHERE gm.group_id=? ORDER BY gm.joined_at`,
+    )
+    .all(groupId);
+  const resource = db
+    .prepare("SELECT * FROM resources WHERE id=?")
+    .get(g.resource_id);
+  const initiator = db
+    .prepare("SELECT * FROM users WHERE id=?")
+    .get(g.initiator_id);
+  return { ...g, members, resource, initiator };
+};
+
+const getActiveGroupsByResource = (resourceId, slotId = null) => {
+  let q =
+    "SELECT * FROM group_bookings WHERE resource_id=? AND status='collecting'";
+  const params = [resourceId];
+  if (slotId) {
+    q += " AND slot_id=?";
+    params.push(slotId);
+  }
+  q += " ORDER BY created_at DESC";
+  const groups = db.prepare(q).all(...params);
+  return groups.map((g) => {
+    const members = db
+      .prepare(
+        "SELECT gm.*, u.name, u.room_no FROM group_members gm JOIN users u ON u.id=gm.user_id WHERE gm.group_id=? ORDER BY gm.joined_at",
+      )
+      .all(g.id);
+    return { ...g, members };
+  });
+};
+
+const getUserGroups = (userId) => {
+  const asMember = db
+    .prepare(
+      `SELECT DISTINCT gb.* FROM group_bookings gb
+      JOIN group_members gm ON gm.group_id=gb.id
+      WHERE gm.user_id=?
+      ORDER BY gb.created_at DESC`,
+    )
+    .all(userId);
+  return asMember.map((g) => {
+    const members = db
+      .prepare(
+        "SELECT gm.*, u.name, u.room_no, u.is_admin FROM group_members gm JOIN users u ON u.id=gm.user_id WHERE gm.group_id=? ORDER BY gm.joined_at",
+      )
+      .all(g.id);
+    const role =
+      g.initiator_id === userId
+        ? "initiator"
+        : members.find((m) => m.user_id === userId)?.status === "confirmed"
+          ? "member_booked"
+          : "member";
+    return { ...g, members, role };
+  });
+};
+
+const markGroupMemberNoShow = (memberId) => {
+  const m = db.prepare("SELECT * FROM group_members WHERE id=?").get(memberId);
+  if (!m) return null;
+  const tx = db.transaction(() => {
+    db.prepare(
+      "UPDATE group_members SET status='no_show', no_show=1 WHERE id=?",
+    ).run(memberId);
+    if (m.booking_id) {
+      db.prepare(
+        "UPDATE bookings SET status='no_show', no_show=1 WHERE id=?",
+      ).run(m.booking_id);
+    }
+  });
+  tx();
+  const levelResult = addCreditPoints(
+    m.user_id,
+    POINT_RULES.NO_SHOW,
+    "penalty",
+    "拼场预约未到场/爽约（成员分别记过）",
+    m.booking_id,
+  );
+  const suspendedNow = checkAndApplySuspension(m.user_id);
+  return { levelResult, suspendedNow };
+};
+
+const markGroupMemberCheckIn = (memberId) => {
+  const m = db.prepare("SELECT * FROM group_members WHERE id=?").get(memberId);
+  if (!m) return null;
+  const tx = db.transaction(() => {
+    db.prepare(
+      "UPDATE group_members SET status='checked_in', checked_in_at=datetime('now','localtime') WHERE id=?",
+    ).run(memberId);
+    if (m.booking_id) {
+      db.prepare(
+        "UPDATE bookings SET status='checked_in', checked_in_at=datetime('now','localtime') WHERE id=?",
+      ).run(m.booking_id);
+    }
+  });
+  tx();
+  const levelResult = addCreditPoints(
+    m.user_id,
+    POINT_RULES.CHECK_IN,
+    "reward",
+    "拼场预约按时到场核销",
+    m.booking_id,
+  );
+  return { levelResult };
+};
+
+const markGroupCompleted = (groupId) => {
+  db.prepare("UPDATE group_bookings SET status='completed' WHERE id=?").run(
+    groupId,
+  );
+  return true;
+};
+
 module.exports = {
   CATEGORIES,
   POINT_RULES,
@@ -365,4 +597,13 @@ module.exports = {
   canBookNow,
   getLevelDistribution,
   getHighLevelByResource,
+  checkExpiredGroupBookings,
+  confirmGroupBooking,
+  cancelGroupBooking,
+  getGroupDetail,
+  getActiveGroupsByResource,
+  getUserGroups,
+  markGroupMemberNoShow,
+  markGroupMemberCheckIn,
+  markGroupCompleted,
 };

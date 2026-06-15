@@ -69,11 +69,47 @@ const init = () => {
       qty INTEGER NOT NULL DEFAULT 1,
       status TEXT NOT NULL DEFAULT 'confirmed',
       no_show INTEGER DEFAULT 0,
+      group_id INTEGER,
+      group_member_id INTEGER,
       created_at TEXT DEFAULT (datetime('now','localtime')),
       cancelled_at TEXT,
       checked_in_at TEXT,
       FOREIGN KEY (user_id) REFERENCES users(id),
       FOREIGN KEY (resource_id) REFERENCES resources(id)
+    );
+    CREATE TABLE IF NOT EXISTS group_bookings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      initiator_id INTEGER NOT NULL,
+      resource_id INTEGER NOT NULL,
+      slot_id INTEGER,
+      booking_type TEXT NOT NULL DEFAULT 'slot',
+      start_date TEXT,
+      end_date TEXT,
+      total_needed INTEGER NOT NULL DEFAULT 2,
+      current_count INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'collecting',
+      deadline TEXT NOT NULL,
+      master_booking_id INTEGER,
+      note TEXT,
+      created_at TEXT DEFAULT (datetime('now','localtime')),
+      confirmed_at TEXT,
+      cancelled_at TEXT,
+      FOREIGN KEY (initiator_id) REFERENCES users(id),
+      FOREIGN KEY (resource_id) REFERENCES resources(id)
+    );
+    CREATE TABLE IF NOT EXISTS group_members (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      qty INTEGER NOT NULL DEFAULT 1,
+      is_initiator INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'joined',
+      booking_id INTEGER,
+      joined_at TEXT DEFAULT (datetime('now','localtime')),
+      checked_in_at TEXT,
+      no_show INTEGER DEFAULT 0,
+      FOREIGN KEY (group_id) REFERENCES group_bookings(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id)
     );
     CREATE TABLE IF NOT EXISTS waitlist (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -111,10 +147,39 @@ const init = () => {
       created_at TEXT DEFAULT (datetime('now','localtime')),
       FOREIGN KEY (user_id) REFERENCES users(id)
     );
+  `);
+};
+
+const createIndexes = () => {
+  db.exec(`
     CREATE INDEX IF NOT EXISTS idx_slots_resource ON time_slots(resource_id, slot_date);
     CREATE INDEX IF NOT EXISTS idx_bookings_user ON bookings(user_id, status);
     CREATE INDEX IF NOT EXISTS idx_waitlist_slot ON waitlist(slot_id, status);
+    CREATE INDEX IF NOT EXISTS idx_group_resource ON group_bookings(resource_id, status);
+    CREATE INDEX IF NOT EXISTS idx_group_slot ON group_bookings(slot_id, status);
+    CREATE INDEX IF NOT EXISTS idx_group_initiator ON group_bookings(initiator_id);
+    CREATE INDEX IF NOT EXISTS idx_group_members_group ON group_members(group_id);
+    CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members(user_id);
+    CREATE INDEX IF NOT EXISTS idx_bookings_group ON bookings(group_id);
   `);
+};
+
+const addMissingColumns = () => {
+  const addCol = (table, col, def) => {
+    try {
+      const rows = db.pragma(`table_info(${table})`);
+      if (!rows.find((r) => r.name === col)) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+      }
+    } catch (e) {
+      console.warn(`[db] addCol ${table}.${col} warn:`, e.message);
+    }
+  };
+  addCol("bookings", "group_id", "INTEGER");
+  addCol("bookings", "group_member_id", "INTEGER");
+  addCol("users", "room_no", "TEXT");
+  addCol("resources", "category", "TEXT NOT NULL DEFAULT 'stadium'");
+  addCol("resources", "slot_minutes", "INTEGER NOT NULL DEFAULT 60");
 };
 
 const seedDefaultLevels = () => {
@@ -217,5 +282,7 @@ const seedDefaultLevels = () => {
 };
 
 init();
+addMissingColumns();
+createIndexes();
 seedDefaultLevels();
 module.exports = db;

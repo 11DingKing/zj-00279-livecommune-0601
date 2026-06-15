@@ -24,13 +24,31 @@ const {
   canBookNow,
   getLevelDistribution,
   getHighLevelByResource,
+  checkExpiredGroupBookings,
+  confirmGroupBooking,
+  cancelGroupBooking,
+  getGroupDetail,
+  getActiveGroupsByResource,
+  getUserGroups,
+  markGroupMemberNoShow,
+  markGroupMemberCheckIn,
+  markGroupCompleted,
 } = require("./utils");
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-const currentUser = (req) => {
+app.use((req, res, next) => {
+  try {
+    checkExpiredGroupBookings();
+  } catch (e) {
+    console.error("[拼场过期检查] 出错:", e.message);
+  }
+  next();
+});
+
+const currentUser = (req, res) => {
   const uid = Number(req.headers["x-user-id"] || 1);
   return (
     db.prepare("SELECT * FROM users WHERE id=?").get(uid) ||
@@ -468,6 +486,293 @@ app.post("/api/waitlist/:id/cancel", (req, res) => {
   res.json({ ok: true });
 });
 
+app.get("/api/group-bookings/active/:resourceId", (req, res) => {
+  const { slot_id } = req.query;
+  const rid = Number(req.params.resourceId);
+  const list = getActiveGroupsByResource(
+    rid,
+    slot_id ? Number(slot_id) : null,
+  ).map((g) => ({
+    ...g,
+    remaining: Math.max(0, g.total_needed - g.current_count),
+    progress: Math.round((g.current_count / g.total_needed) * 100),
+  }));
+  res.json(list);
+});
+
+app.get("/api/group-bookings/public", (req, res) => {
+  const list = db
+    .prepare(
+      `SELECT gb.*, r.name resource_name, r.category, r.category category_key
+       FROM group_bookings gb
+       JOIN resources r ON r.id=gb.resource_id
+       WHERE gb.status='collecting'
+       ORDER BY gb.created_at DESC LIMIT 50`,
+    )
+    .all()
+    .map((g) => {
+      const members = db
+        .prepare(
+          "SELECT gm.*, u.name, u.room_no FROM group_members gm JOIN users u ON u.id=gm.user_id WHERE gm.group_id=? ORDER BY gm.joined_at",
+        )
+        .all(g.id);
+      return {
+        ...g,
+        members,
+        remaining: Math.max(0, g.total_needed - g.current_count),
+        progress: Math.round((g.current_count / g.total_needed) * 100),
+        category_label: CATEGORIES[g.category]?.label,
+        category_icon: CATEGORIES[g.category]?.icon,
+      };
+    });
+  res.json(list);
+});
+
+app.get("/api/group-bookings/mine", (req, res) => {
+  const u = currentUser(req);
+  const list = getUserGroups(u.id).map((g) => ({
+    ...g,
+    remaining: Math.max(0, g.total_needed - g.current_count),
+    progress: Math.round((g.current_count / g.total_needed) * 100),
+    category_label:
+      CATEGORIES[g.booking_type === "range" ? "apartment" : "sports"]?.label,
+  }));
+  const resources = db.prepare("SELECT id,name,category FROM resources").all();
+  const withRes = list.map((g) => {
+    const r = resources.find((x) => x.id === g.resource_id) || {};
+    return {
+      ...g,
+      resource_name: r.name || "(资源已下架)",
+      category: r.category || g.booking_type,
+      category_label: CATEGORIES[r.category]?.label || g.category_label,
+      category_icon: CATEGORIES[r.category]?.icon || "🏢",
+    };
+  });
+  res.json(withRes);
+});
+
+app.get("/api/group-bookings/:id", (req, res) => {
+  const u = currentUser(req);
+  const g = getGroupDetail(Number(req.params.id));
+  if (!g) return res.status(404).json({ error: "拼场不存在" });
+  const isMember = g.members.some((m) => m.user_id === u.id);
+  if (!isMember && !u.is_admin)
+    return res.status(403).json({ error: "无权限查看" });
+  g.remaining = Math.max(0, g.total_needed - g.current_count);
+  g.progress = Math.round((g.current_count / g.total_needed) * 100);
+  g.category_label = CATEGORIES[g.resource?.category]?.label;
+  g.category_icon = CATEGORIES[g.resource?.category]?.icon;
+  res.json(g);
+});
+
+app.post("/api/group-bookings", (req, res) => {
+  const u = currentUser(req);
+  const sus = isSuspended(u.id);
+  if (sus)
+    return res
+      .status(403)
+      .json({ error: `账号已被限制，至${sus.end_date}`, suspension: sus });
+  const {
+    resource_id,
+    slot_id,
+    total_needed,
+    start_date,
+    end_date,
+    deadline,
+    note,
+    qty = 1,
+  } = req.body;
+  const r = db.prepare("SELECT * FROM resources WHERE id=?").get(resource_id);
+  if (!r) return res.status(404).json({ error: "资源不存在" });
+  if (r.status === "maintenance")
+    return res.status(400).json({ error: "资源维护中" });
+  const booking_type = r.category === "apartment" ? "range" : "slot";
+  let targetDate = start_date;
+  if (slot_id) {
+    const s = db
+      .prepare("SELECT slot_date FROM time_slots WHERE id=?")
+      .get(slot_id);
+    if (s) targetDate = s.slot_date;
+  }
+  const checkResult = canBookNow(
+    u.id,
+    targetDate || dayjs().format("YYYY-MM-DD"),
+  );
+  if (!checkResult.ok) return res.status(403).json({ error: checkResult.msg });
+  const need = Math.max(2, Number(total_needed) || 2);
+  if (need > r.capacity)
+    return res
+      .status(400)
+      .json({ error: `拼场人数不能超过资源容量${r.capacity}` });
+  const myQty = Math.max(1, Math.min(need, Number(qty) || 1));
+  const dl = deadline || dayjs().add(6, "hour").format("YYYY-MM-DD HH:mm:ss");
+
+  const tx = db.transaction(() => {
+    const gid = db
+      .prepare(
+        `INSERT INTO group_bookings (initiator_id,resource_id,slot_id,booking_type,start_date,end_date,total_needed,current_count,deadline,note)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        u.id,
+        resource_id,
+        slot_id || null,
+        booking_type,
+        booking_type === "range" ? start_date : null,
+        booking_type === "range" ? end_date : null,
+        need,
+        myQty,
+        dl,
+        note || null,
+      ).lastInsertRowid;
+    db.prepare(
+      `INSERT INTO group_members (group_id,user_id,qty,is_initiator,status) VALUES (?,?,?,1,'joined')`,
+    ).run(gid, u.id, myQty);
+    return gid;
+  });
+  try {
+    const gid = tx();
+    const g = getGroupDetail(gid);
+    g.remaining = Math.max(0, g.total_needed - g.current_count);
+    g.progress = Math.round((g.current_count / g.total_needed) * 100);
+    res.json({ ok: true, id: gid, group: g });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.post("/api/group-bookings/:id/join", (req, res) => {
+  const u = currentUser(req);
+  const sus = isSuspended(u.id);
+  if (sus) return res.status(403).json({ error: `账号已被限制` });
+  const gid = Number(req.params.id);
+  const g = db.prepare("SELECT * FROM group_bookings WHERE id=?").get(gid);
+  if (!g) return res.status(404).json({ error: "拼场不存在" });
+  if (g.status !== "collecting")
+    return res.status(400).json({ error: "拼场已结束/已取消" });
+  const exists = db
+    .prepare("SELECT id FROM group_members WHERE group_id=? AND user_id=?")
+    .get(gid, u.id);
+  if (exists) return res.status(400).json({ error: "您已加入此拼场" });
+  const remaining = g.total_needed - g.current_count;
+  if (remaining <= 0) return res.status(400).json({ error: "拼场人数已满" });
+  const qty = Math.max(1, Math.min(remaining, Number(req.body?.qty) || 1));
+  let targetDate = g.start_date;
+  if (g.slot_id) {
+    const s = db
+      .prepare("SELECT slot_date FROM time_slots WHERE id=?")
+      .get(g.slot_id);
+    if (s) targetDate = s.slot_date;
+  }
+  const checkResult = canBookNow(
+    u.id,
+    targetDate || dayjs().format("YYYY-MM-DD"),
+  );
+  if (!checkResult.ok) return res.status(403).json({ error: checkResult.msg });
+
+  const tx = db.transaction(() => {
+    db.prepare(
+      "INSERT INTO group_members (group_id,user_id,qty,is_initiator,status) VALUES (?,?,?,0,'joined')",
+    ).run(gid, u.id, qty);
+    db.prepare(
+      "UPDATE group_bookings SET current_count=current_count+? WHERE id=?",
+    ).run(qty, gid);
+  });
+  tx();
+  const updated = db
+    .prepare("SELECT * FROM group_bookings WHERE id=?")
+    .get(gid);
+  let confirmed = null;
+  if (updated.current_count >= updated.total_needed) {
+    confirmed = confirmGroupBooking(gid);
+  }
+  const detail = getGroupDetail(gid);
+  detail.remaining = Math.max(0, detail.total_needed - detail.current_count);
+  detail.progress = Math.round(
+    (detail.current_count / detail.total_needed) * 100,
+  );
+  res.json({ ok: true, joined: true, confirmed: !!confirmed, group: detail });
+});
+
+app.post("/api/group-bookings/:id/leave", (req, res) => {
+  const u = currentUser(req);
+  const gid = Number(req.params.id);
+  const g = db.prepare("SELECT * FROM group_bookings WHERE id=?").get(gid);
+  if (!g) return res.status(404).json({ error: "拼场不存在" });
+  if (g.status !== "collecting")
+    return res
+      .status(400)
+      .json({ error: "拼场已成单/已取消，需通过取消预约方式退出" });
+  const member = db
+    .prepare("SELECT * FROM group_members WHERE group_id=? AND user_id=?")
+    .get(gid, u.id);
+  if (!member) return res.status(400).json({ error: "您未加入此拼场" });
+  if (member.is_initiator) {
+    cancelGroupBooking(gid, "发起人退出拼场");
+    return res.json({
+      ok: true,
+      cancelled: true,
+      message: "发起人退出，拼场已取消",
+    });
+  }
+  const tx = db.transaction(() => {
+    db.prepare("DELETE FROM group_members WHERE id=?").run(member.id);
+    db.prepare(
+      "UPDATE group_bookings SET current_count=current_count-? WHERE id=?",
+    ).run(member.qty, gid);
+  });
+  tx();
+  const detail = getGroupDetail(gid);
+  detail.remaining = Math.max(0, detail.total_needed - detail.current_count);
+  detail.progress = Math.round(
+    (detail.current_count / detail.total_needed) * 100,
+  );
+  res.json({ ok: true, left: true, group: detail });
+});
+
+app.post("/api/group-bookings/:id/cancel", (req, res) => {
+  const u = currentUser(req);
+  const gid = Number(req.params.id);
+  const g = db.prepare("SELECT * FROM group_bookings WHERE id=?").get(gid);
+  if (!g) return res.status(404).json({ error: "拼场不存在" });
+  if (g.initiator_id !== u.id && !u.is_admin)
+    return res.status(403).json({ error: "仅发起人或管理员可取消拼场" });
+  if (g.status === "completed" || g.status === "cancelled")
+    return res.status(400).json({ error: "拼场状态不可取消" });
+  cancelGroupBooking(
+    gid,
+    req.body?.reason || (u.is_admin ? "管理员取消拼场" : "发起人取消拼场"),
+  );
+  res.json({ ok: true, cancelled: true });
+});
+
+app.post("/api/group-bookings/members/:memberId/checkin", (req, res) => {
+  const u = currentUser(req);
+  if (!u.is_admin) return res.status(403).json({ error: "仅管理员可操作" });
+  const r = markGroupMemberCheckIn(Number(req.params.memberId));
+  if (!r) return res.status(404).json({ error: "成员不存在" });
+  res.json({
+    ok: true,
+    points_added: POINT_RULES.CHECK_IN,
+    level_changed: r.levelResult?.level_changed,
+    new_level: r.levelResult?.new_level,
+  });
+});
+
+app.post("/api/group-bookings/members/:memberId/noshow", (req, res) => {
+  const u = currentUser(req);
+  if (!u.is_admin) return res.status(403).json({ error: "仅管理员可操作" });
+  const r = markGroupMemberNoShow(Number(req.params.memberId));
+  if (!r) return res.status(404).json({ error: "成员不存在" });
+  res.json({
+    ok: true,
+    points_deducted: Math.abs(POINT_RULES.NO_SHOW),
+    suspendedNow: r.suspendedNow,
+    level_changed: r.levelResult?.level_changed,
+    new_level: r.levelResult?.new_level,
+  });
+});
+
 app.get("/api/bookings/mine", (req, res) => {
   const u = currentUser(req);
   const { status } = req.query;
@@ -518,11 +823,17 @@ app.get("/api/bookings", (req, res) => {
   let q = `
     SELECT b.*, u.name user_name, u.phone, u.room_no,
       r.name resource_name, r.category,
-      ts.slot_date, ts.start_time, ts.end_time
+      ts.slot_date, ts.start_time, ts.end_time,
+      gb.status group_status, gb.total_needed group_total_needed, gb.current_count group_count,
+      gm.is_initiator group_is_initiator, gm.status member_status,
+      ui.name initiator_name
     FROM bookings b
     JOIN users u ON u.id=b.user_id
     JOIN resources r ON r.id=b.resource_id
     LEFT JOIN time_slots ts ON ts.id=b.slot_id
+    LEFT JOIN group_bookings gb ON gb.id=b.group_id
+    LEFT JOIN group_members gm ON gm.id=b.group_member_id
+    LEFT JOIN users ui ON ui.id=gb.initiator_id
     WHERE 1=1
   `;
   const params = [];
@@ -550,6 +861,8 @@ app.get("/api/bookings", (req, res) => {
       ...b,
       category_label: CATEGORIES[b.category]?.label,
       category_icon: CATEGORIES[b.category]?.icon,
+      is_group: !!b.group_id,
+      group_member_id: b.group_member_id,
     }));
   res.json(list);
 });
@@ -738,6 +1051,135 @@ app.get("/api/stats/high-level-by-resource", (req, res) => {
         : 0,
   }));
   res.json(rows);
+});
+
+app.get("/api/stats/group-bookings", (req, res) => {
+  const { from, to } = req.query;
+  const f = from || dayjs().subtract(30, "day").format("YYYY-MM-DD");
+  const t = to || dayjs().format("YYYY-MM-DD");
+  const overall = db
+    .prepare(
+      `SELECT
+       COUNT(*) total_groups,
+       SUM(CASE WHEN status='confirmed' OR status='completed' THEN 1 ELSE 0 END) success_groups,
+       SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END) failed_groups,
+       AVG(CASE WHEN status='confirmed' OR status='completed' THEN current_count END) avg_people_success,
+       AVG(total_needed) avg_people_target,
+       AVG(current_count) avg_people_all
+      FROM group_bookings WHERE date(created_at) BETWEEN ? AND ?`,
+    )
+    .get(f, t);
+  const byResource = db
+    .prepare(
+      `SELECT
+       r.id, r.name, r.category,
+       COUNT(gb.id) total_groups,
+       SUM(CASE WHEN gb.status IN ('confirmed','completed') THEN 1 ELSE 0 END) success_groups,
+       SUM(CASE WHEN gb.status='cancelled' AND (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id=gb.id AND gm.status='joined')>0 THEN 1
+            WHEN gb.status='cancelled' THEN 1 ELSE 0 END) failed_groups,
+       AVG(CASE WHEN gb.status IN ('confirmed','completed') THEN gb.current_count END) avg_people_success,
+       AVG(gb.total_needed) avg_people_target
+      FROM resources r
+      LEFT JOIN group_bookings gb ON gb.resource_id=r.id AND date(gb.created_at) BETWEEN ? AND ?
+      GROUP BY r.id ORDER BY total_groups DESC`,
+    )
+    .all(f, t)
+    .map((r) => ({
+      ...r,
+      category_label: CATEGORIES[r.category]?.label,
+      category_icon: CATEGORIES[r.category]?.icon,
+      success_rate:
+        r.total_groups > 0
+          ? Math.round(((r.success_groups || 0) / r.total_groups) * 100)
+          : 0,
+      avg_people_success: r.avg_people_success
+        ? Math.round(r.avg_people_success * 10) / 10
+        : 0,
+      avg_people_target: r.avg_people_target
+        ? Math.round(r.avg_people_target * 10) / 10
+        : 0,
+    }));
+  const collectingNow = db
+    .prepare("SELECT COUNT(*) c FROM group_bookings WHERE status='collecting'")
+    .get().c;
+  res.json({
+    overall: {
+      total_groups: overall.total_groups || 0,
+      success_groups: overall.success_groups || 0,
+      failed_groups: overall.failed_groups || 0,
+      success_rate:
+        overall.total_groups > 0
+          ? Math.round(
+              ((overall.success_groups || 0) / overall.total_groups) * 100,
+            )
+          : 0,
+      avg_people_success: overall.avg_people_success
+        ? Math.round(overall.avg_people_success * 10) / 10
+        : 0,
+      avg_people_target: overall.avg_people_target
+        ? Math.round(overall.avg_people_target * 10) / 10
+        : 0,
+      collecting_now: collectingNow || 0,
+    },
+    by_resource: byResource,
+  });
+});
+
+app.get("/api/admin/group-bookings", (req, res) => {
+  const { resource_id, status, from, to } = req.query;
+  let q = `
+    SELECT gb.*,
+      r.name resource_name, r.category,
+      ui.name initiator_name, ui.room_no initiator_room,
+      (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id=gb.id) member_count,
+      (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id=gb.id AND gm.status='no_show') no_show_count,
+      (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id=gb.id AND gm.status='checked_in') checked_in_count
+    FROM group_bookings gb
+    JOIN resources r ON r.id=gb.resource_id
+    JOIN users ui ON ui.id=gb.initiator_id
+    WHERE 1=1
+  `;
+  const params = [];
+  if (resource_id) {
+    q += " AND gb.resource_id=?";
+    params.push(resource_id);
+  }
+  if (status) {
+    q += " AND gb.status=?";
+    params.push(status);
+  }
+  if (from) {
+    q += " AND date(gb.created_at)>=?";
+    params.push(from);
+  }
+  if (to) {
+    q += " AND date(gb.created_at)<=?";
+    params.push(to);
+  }
+  q += " ORDER BY gb.created_at DESC LIMIT 500";
+  const list = db
+    .prepare(q)
+    .all(...params)
+    .map((g) => ({
+      ...g,
+      category_label: CATEGORIES[g.category]?.label,
+      category_icon: CATEGORIES[g.category]?.icon,
+      progress: Math.round((g.current_count / g.total_needed) * 100),
+      success:
+        g.status === "confirmed" || g.status === "completed" ? true : false,
+    }));
+  res.json(list);
+});
+
+app.get("/api/admin/group-bookings/:id", (req, res) => {
+  const u = currentUser(req);
+  if (!u.is_admin) return res.status(403).json({ error: "仅管理员可访问" });
+  const g = getGroupDetail(Number(req.params.id));
+  if (!g) return res.status(404).json({ error: "拼场不存在" });
+  g.progress = Math.round((g.current_count / g.total_needed) * 100);
+  g.category_label = CATEGORIES[g.resource?.category]?.label;
+  g.category_icon = CATEGORIES[g.resource?.category]?.icon;
+  res.json(g);
 });
 
 const BUILD_DIR = path.join(__dirname, "..", "..", "client", "dist");

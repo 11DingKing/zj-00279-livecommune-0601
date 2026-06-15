@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import dayjs from "dayjs";
-import api from "../../api.js";
+import api, { groupStats } from "../../api.js";
 import { useApp } from "../../App.jsx";
 
 export default function AdminStats() {
@@ -14,6 +14,10 @@ export default function AdminStats() {
   );
   const [levelDist, setLevelDist] = useState({ total: 0, distribution: [] });
   const [highLevelByRes, setHighLevelByRes] = useState([]);
+  const [groupStatsData, setGroupStatsData] = useState({
+    overall: {},
+    by_resource: [],
+  });
   const { showToast } = useApp();
 
   const fetchOverview = async () => {
@@ -74,12 +78,22 @@ export default function AdminStats() {
     }
   };
 
+  const fetchGroupStats = async () => {
+    try {
+      const { data } = await groupStats.overview();
+      setGroupStatsData(data);
+    } catch (e) {
+      showToast(e.message, "error", "❌");
+    }
+  };
+
   useEffect(() => {
     fetchOverview();
     fetchByRes();
     fetchTrend();
     fetchLevelDist();
     fetchHighLevelByRes();
+    fetchGroupStats();
   }, []);
   useEffect(() => {
     fetchSlot();
@@ -120,6 +134,47 @@ export default function AdminStats() {
             {overview.waitingCount || 0}
           </div>
           <div className="lab">候补队列人数</div>
+        </div>
+      </div>
+
+      <div className="stat-cards" style={{ marginBottom: 24 }}>
+        <div className="stat-card">
+          <div className="val" style={{ color: "#8b5cf6" }}>
+            {groupStatsData.overall?.collecting_now || 0}
+          </div>
+          <div className="lab">🫂 正在招募拼场</div>
+        </div>
+        <div className="stat-card">
+          <div className="val">{groupStatsData.overall?.total_groups || 0}</div>
+          <div className="lab">30天拼场总数</div>
+        </div>
+        <div className="stat-card">
+          <div
+            className="val"
+            style={{
+              color:
+                (groupStatsData.overall?.success_rate || 0) >= 80
+                  ? "#10b981"
+                  : (groupStatsData.overall?.success_rate || 0) >= 50
+                    ? "#f59e0b"
+                    : "#ef4444",
+            }}
+          >
+            {groupStatsData.overall?.success_rate || 0}%
+          </div>
+          <div className="lab">✅ 拼场成功率</div>
+        </div>
+        <div className="stat-card">
+          <div className="val" style={{ color: "#0891b2" }}>
+            {groupStatsData.overall?.avg_people_success || 0}
+          </div>
+          <div className="lab">👥 成功场次平均人数</div>
+        </div>
+        <div className="stat-card">
+          <div className="val" style={{ color: "#d97706" }}>
+            {groupStatsData.overall?.avg_people_target || 0}
+          </div>
+          <div className="lab">🎯 平均目标人数</div>
         </div>
       </div>
 
@@ -477,6 +532,77 @@ export default function AdminStats() {
             </tbody>
           </table>
         </div>
+      </div>
+
+      <div className="chart-wrap" style={{ marginTop: 24 }}>
+        <h3 style={{ margin: "0 0 16px", fontSize: 15 }}>
+          🤝 各场馆拼场统计（30天成功率 / 场均人数）
+        </h3>
+        <table className="data">
+          <thead>
+            <tr>
+              <th>场馆</th>
+              <th>分类</th>
+              <th>发起拼场数</th>
+              <th>成功成单数</th>
+              <th>已取消/失败</th>
+              <th>成功率</th>
+              <th>场均实际人数</th>
+              <th>场均目标人数</th>
+            </tr>
+          </thead>
+          <tbody>
+            {groupStatsData.by_resource?.map((r) => (
+              <tr key={r.id}>
+                <td>
+                  <span>{r.category_icon}</span> <b>{r.name}</b>
+                  <div style={{ fontSize: 11, color: "#8b5cf6" }}>
+                    {r.category_label}
+                  </div>
+                </td>
+                <td>
+                  <span className="badge badge-purple">{r.category_label}</span>
+                </td>
+                <td>{r.total_groups || 0}</td>
+                <td style={{ color: "#10b981", fontWeight: 600 }}>
+                  {r.success_groups || 0}
+                </td>
+                <td style={{ color: r.failed_groups ? "#ef4444" : "inherit" }}>
+                  {r.failed_groups || 0}
+                </td>
+                <td>
+                  <span
+                    className={`badge ${r.success_rate >= 80 ? "badge-green" : r.success_rate >= 50 ? "badge-yellow" : "badge-red"}`}
+                  >
+                    {r.success_rate || 0}%
+                  </span>
+                </td>
+                <td>
+                  {r.avg_people_success || "-"}
+                  {r.total_groups > 0 && (
+                    <span style={{ color: "#6b7280" }}> 人</span>
+                  )}
+                </td>
+                <td>
+                  {r.avg_people_target || "-"}
+                  {r.total_groups > 0 && (
+                    <span style={{ color: "#6b7280" }}> 人</span>
+                  )}
+                </td>
+              </tr>
+            ))}
+            {(!groupStatsData.by_resource ||
+              groupStatsData.by_resource.length === 0) && (
+              <tr>
+                <td colSpan={8}>
+                  <div className="empty" style={{ background: "#fff" }}>
+                    <div className="icon">📊</div>暂无拼场数据
+                  </div>
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
       </div>
     </div>
   );
