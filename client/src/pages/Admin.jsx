@@ -33,6 +33,14 @@ export default function Admin() {
           📝 预约管理
         </NavLink>
         <NavLink
+          to="/admin/levels"
+          className={({ isActive }) =>
+            `admin-nav-item ${isActive ? "active" : ""}`
+          }
+        >
+          🏅 等级权益
+        </NavLink>
+        <NavLink
           to="/admin/users"
           className={({ isActive }) =>
             `admin-nav-item ${isActive ? "active" : ""}`

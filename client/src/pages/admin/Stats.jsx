@@ -12,6 +12,8 @@ export default function AdminStats() {
   const [selectedDate, setSelectedDate] = useState(
     dayjs().format("YYYY-MM-DD"),
   );
+  const [levelDist, setLevelDist] = useState({ total: 0, distribution: [] });
+  const [highLevelByRes, setHighLevelByRes] = useState([]);
   const { showToast } = useApp();
 
   const fetchOverview = async () => {
@@ -54,10 +56,30 @@ export default function AdminStats() {
     }
   };
 
+  const fetchLevelDist = async () => {
+    try {
+      const { data } = await api.get("/stats/level-distribution");
+      setLevelDist(data);
+    } catch (e) {
+      showToast(e.message, "error", "❌");
+    }
+  };
+
+  const fetchHighLevelByRes = async () => {
+    try {
+      const { data } = await api.get("/stats/high-level-by-resource");
+      setHighLevelByRes(data);
+    } catch (e) {
+      showToast(e.message, "error", "❌");
+    }
+  };
+
   useEffect(() => {
     fetchOverview();
     fetchByRes();
     fetchTrend();
+    fetchLevelDist();
+    fetchHighLevelByRes();
   }, []);
   useEffect(() => {
     fetchSlot();
@@ -65,6 +87,10 @@ export default function AdminStats() {
 
   const maxTrend = Math.max(1, ...trend.map((t) => t.total));
   const maxByRes = Math.max(1, ...byResource.map((r) => r.total_bookings));
+  const maxDistPercent = Math.max(
+    1,
+    ...levelDist.distribution.map((d) => d.percentage),
+  );
 
   return (
     <div>
@@ -328,6 +354,129 @@ export default function AdminStats() {
             ))}
           </tbody>
         </table>
+      </div>
+
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "1fr 1fr",
+          gap: 20,
+          marginTop: 24,
+        }}
+      >
+        <div className="chart-wrap">
+          <h3 style={{ margin: "0 0 16px", fontSize: 15 }}>
+            🧮 住户等级分布
+            <span className="badge badge-blue" style={{ marginLeft: 8 }}>
+              共 {levelDist.total} 位住户
+            </span>
+          </h3>
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            {levelDist.distribution.map((d) => (
+              <div key={d.level_key}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    fontSize: 13,
+                    marginBottom: 4,
+                    alignItems: "center",
+                  }}
+                >
+                  <span style={{ color: d.color, fontWeight: 600 }}>
+                    {d.icon} {d.name}
+                  </span>
+                  <span style={{ color: "#6b7280" }}>
+                    <b>{d.user_count}</b> 人 · {d.percentage}%
+                  </span>
+                </div>
+                <div className="progress-bar">
+                  <div
+                    style={{
+                      width: `${(d.percentage / maxDistPercent) * 100}%`,
+                      background: d.color,
+                    }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="chart-wrap">
+          <h3 style={{ margin: "0 0 16px", fontSize: 15 }}>
+            🏆 各场馆高等级用户占比
+            <span
+              className="badge badge-yellow"
+              style={{ marginLeft: 8, fontSize: 11 }}
+            >
+              黄金及以上
+            </span>
+          </h3>
+          <table className="data">
+            <thead>
+              <tr>
+                <th>场馆</th>
+                <th>使用用户</th>
+                <th>高等级用户</th>
+                <th>占比</th>
+              </tr>
+            </thead>
+            <tbody>
+              {highLevelByRes.map((r) => (
+                <tr key={r.id}>
+                  <td>
+                    <span>{r.category_icon}</span> <b>{r.name}</b>
+                    <div style={{ fontSize: 11, color: "#8b5cf6" }}>
+                      {r.category_label}
+                    </div>
+                  </td>
+                  <td>{r.total_users}</td>
+                  <td style={{ color: "#d97706", fontWeight: 600 }}>
+                    {r.high_level_users}
+                  </td>
+                  <td>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                    >
+                      <div className="progress-bar" style={{ width: 80 }}>
+                        <div
+                          style={{
+                            width: `${r.high_level_ratio}%`,
+                            background:
+                              r.high_level_ratio >= 50
+                                ? "#d97706"
+                                : r.high_level_ratio >= 30
+                                  ? "#f59e0b"
+                                  : "#6366f1",
+                          }}
+                        />
+                      </div>
+                      <span
+                        className={`badge ${r.high_level_ratio >= 50 ? "badge-yellow" : r.high_level_ratio >= 30 ? "badge-blue" : "badge-gray"}`}
+                      >
+                        {r.high_level_ratio}%
+                      </span>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {highLevelByRes.length === 0 && (
+                <tr>
+                  <td colSpan={4}>
+                    <div className="empty">
+                      <div className="icon">📊</div>暂无数据
+                    </div>
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );

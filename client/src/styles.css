@@ -795,3 +795,24 @@ table.data tr:hover td {
   border: 1px solid #93c5fd;
   color: #1e40af;
 }
+
+.rule-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--gray-50);
+  border-radius: 8px;
+  border: 1px solid var(--gray-200);
+}
+
+.badge-sm {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+textarea.textarea {
+  resize: vertical;
+  min-height: 60px;
+  font-family: inherit;
+}

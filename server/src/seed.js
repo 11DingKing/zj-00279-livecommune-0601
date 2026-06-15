@@ -1,6 +1,11 @@
 const db = require("./db");
 const dayjs = require("dayjs");
-const { CATEGORIES } = require("./utils");
+const {
+  CATEGORIES,
+  addCreditPoints,
+  recalculateUserLevel,
+  POINT_RULES,
+} = require("./utils");
 
 const seed = () => {
   const users = db.prepare("SELECT COUNT(*) c FROM users").get().c;
@@ -411,9 +416,6 @@ const seed = () => {
   }
   console.log("[seed] 候补记录 OK");
 
-  const insLog = db.prepare(
-    "INSERT INTO credit_logs (user_id,type,reason,points,booking_id,created_at) VALUES (?,?,?,?,?,?)",
-  );
   const past1 = insBooking.run(
     user1,
     sport3,
@@ -425,13 +427,12 @@ const seed = () => {
     "no_show",
     today.subtract(8, "day").format("YYYY-MM-DD HH:mm:ss"),
   ).lastInsertRowid;
-  insLog.run(
+  addCreditPoints(
     user1,
+    POINT_RULES.NO_SHOW,
     "penalty",
     "健身时段未到场",
-    -1,
     past1,
-    today.subtract(7, "day").format("YYYY-MM-DD HH:mm:ss"),
   );
   const past2 = insBooking.run(
     user1,
@@ -444,15 +445,21 @@ const seed = () => {
     "no_show",
     today.subtract(15, "day").format("YYYY-MM-DD HH:mm:ss"),
   ).lastInsertRowid;
-  insLog.run(
+  addCreditPoints(
     user1,
+    POINT_RULES.NO_SHOW,
     "penalty",
     "书吧卡座未到场",
-    -1,
     past2,
-    today.subtract(14, "day").format("YYYY-MM-DD HH:mm:ss"),
   );
   console.log("[seed] 爽约历史 OK");
+
+  const allUserIds = db
+    .prepare("SELECT id FROM users WHERE is_admin=0")
+    .all()
+    .map((u) => u.id);
+  allUserIds.forEach((id) => recalculateUserLevel(id));
+  console.log("[seed] 已重算所有用户信誉等级");
 
   console.log("[seed] 全部完成 🎉");
 };

@@ -14,8 +14,26 @@ const init = () => {
       phone TEXT UNIQUE NOT NULL,
       room_no TEXT,
       is_admin INTEGER DEFAULT 0,
+      credit_points INTEGER DEFAULT 100,
+      credit_level TEXT DEFAULT 'bronze',
       created_at TEXT DEFAULT (datetime('now','localtime'))
     );
+
+    CREATE TABLE IF NOT EXISTS credit_levels (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      level_key TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      min_points INTEGER NOT NULL DEFAULT 0,
+      max_points INTEGER NOT NULL DEFAULT 0,
+      color TEXT DEFAULT '#6b7280',
+      icon TEXT DEFAULT '⭐',
+      booking_advance_days INTEGER NOT NULL DEFAULT 3,
+      max_concurrent_bookings INTEGER NOT NULL DEFAULT 3,
+      priority_weight INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT DEFAULT (datetime('now','localtime'))
+    );
+
     CREATE TABLE IF NOT EXISTS resources (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       category TEXT NOT NULL,
@@ -99,5 +117,105 @@ const init = () => {
   `);
 };
 
+const seedDefaultLevels = () => {
+  const defaultLevels = [
+    {
+      level_key: "blacklist",
+      name: "黑名单",
+      min_points: -9999,
+      max_points: 0,
+      color: "#dc2626",
+      icon: "🚫",
+      booking_advance_days: 0,
+      max_concurrent_bookings: 0,
+      priority_weight: -999,
+      sort_order: 0,
+    },
+    {
+      level_key: "bronze",
+      name: "青铜会员",
+      min_points: 1,
+      max_points: 99,
+      color: "#92400e",
+      icon: "🥉",
+      booking_advance_days: 3,
+      max_concurrent_bookings: 2,
+      priority_weight: 0,
+      sort_order: 1,
+    },
+    {
+      level_key: "silver",
+      name: "白银会员",
+      min_points: 100,
+      max_points: 299,
+      color: "#6b7280",
+      icon: "🥈",
+      booking_advance_days: 5,
+      max_concurrent_bookings: 3,
+      priority_weight: 1,
+      sort_order: 2,
+    },
+    {
+      level_key: "gold",
+      name: "黄金会员",
+      min_points: 300,
+      max_points: 599,
+      color: "#d97706",
+      icon: "🥇",
+      booking_advance_days: 7,
+      max_concurrent_bookings: 5,
+      priority_weight: 2,
+      sort_order: 3,
+    },
+    {
+      level_key: "platinum",
+      name: "铂金会员",
+      min_points: 600,
+      max_points: 999,
+      color: "#0891b2",
+      icon: "💎",
+      booking_advance_days: 10,
+      max_concurrent_bookings: 8,
+      priority_weight: 3,
+      sort_order: 4,
+    },
+    {
+      level_key: "diamond",
+      name: "钻石会员",
+      min_points: 1000,
+      max_points: 999999,
+      color: "#7c3aed",
+      icon: "👑",
+      booking_advance_days: 14,
+      max_concurrent_bookings: 99,
+      priority_weight: 5,
+      sort_order: 5,
+    },
+  ];
+  const insertLevel = db.prepare(`
+    INSERT OR IGNORE INTO credit_levels
+    (level_key,name,min_points,max_points,color,icon,booking_advance_days,max_concurrent_bookings,priority_weight,sort_order)
+    VALUES (?,?,?,?,?,?,?,?,?,?)
+  `);
+  const tx = db.transaction((levels) => {
+    levels.forEach((l) =>
+      insertLevel.run(
+        l.level_key,
+        l.name,
+        l.min_points,
+        l.max_points,
+        l.color,
+        l.icon,
+        l.booking_advance_days,
+        l.max_concurrent_bookings,
+        l.priority_weight,
+        l.sort_order,
+      ),
+    );
+  });
+  tx(defaultLevels);
+};
+
 init();
+seedDefaultLevels();
 module.exports = db;

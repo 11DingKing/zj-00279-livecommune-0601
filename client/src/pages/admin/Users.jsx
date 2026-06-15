@@ -6,10 +6,14 @@ import { useApp } from "../../App.jsx";
 export default function AdminUsers() {
   const [users, setUsers] = useState([]);
   const [userLogs, setUserLogs] = useState({});
+  const [userCredit, setUserCredit] = useState({});
   const [viewLogsOf, setViewLogsOf] = useState(null);
   const [suspendModal, setSuspendModal] = useState(null);
   const [suspendDays, setSuspendDays] = useState(7);
   const [suspendReason, setSuspendReason] = useState("");
+  const [adjustModal, setAdjustModal] = useState(null);
+  const [adjustPoints, setAdjustPoints] = useState(0);
+  const [adjustReason, setAdjustReason] = useState("");
   const { showToast, fetchUsers, fetchMe } = useApp();
 
   const fetch = async () => {
@@ -63,17 +67,44 @@ export default function AdminUsers() {
     }
   };
 
+  const openAdjust = (u) => {
+    setAdjustModal(u);
+    setAdjustPoints(0);
+    setAdjustReason("");
+  };
+
+  const doAdjust = async () => {
+    if (!adjustPoints || isNaN(Number(adjustPoints)))
+      return showToast("请输入有效的积分数值", "error", "⚠️");
+    try {
+      const { data } = await api.post(
+        `/users/${adjustModal.id}/adjust-credit`,
+        {
+          points: Number(adjustPoints),
+          reason: adjustReason,
+        },
+      );
+      let msg = `已调整 ${data.points_adjusted > 0 ? "+" : ""}${data.points_adjusted} 积分`;
+      if (data.level_changed && data.new_level) {
+        msg += `，等级变更为 ${data.new_level.icon} ${data.new_level.name}`;
+      }
+      showToast(msg, "success", data.points_adjusted > 0 ? "🎁" : "⚠️");
+      setAdjustModal(null);
+      fetch();
+      fetchUsers();
+      fetchMe();
+    } catch (e) {
+      showToast(e.message, "error", "❌");
+    }
+  };
+
   const viewLogs = async (u) => {
     setViewLogsOf(u);
-    if (!userLogs[u.id]) {
-      try {
-        const res = await fetch(`/users/${u.id}/logs`);
-      } catch (e) {}
-    }
     api
-      .get("/me", { headers: { "X-User-Id": u.id } })
+      .get(`/users/${u.id}/credit`)
       .then((r) => {
-        setUserLogs((p) => ({ ...p, [u.id]: r.data.creditLogs || [] }));
+        setUserCredit((p) => ({ ...p, [u.id]: r.data }));
+        setUserLogs((p) => ({ ...p, [u.id]: r.data.logs || [] }));
       })
       .catch(() => {});
   };
@@ -84,8 +115,7 @@ export default function AdminUsers() {
     <div>
       <h1 className="page-title">👥 住户信用管理</h1>
       <p className="page-subtitle">
-        30天内累计爽约3次自动封禁14天，管理员可手动封禁/解除 ·
-        查看每一条信用变动
+        查看住户积分等级、信用记录；手动调整积分、封禁/解除封禁
       </p>
 
       <div className="chart-wrap" style={{ padding: 0, overflow: "hidden" }}>
@@ -93,8 +123,8 @@ export default function AdminUsers() {
           <thead>
             <tr>
               <th>住户</th>
-              <th>联系方式</th>
-              <th>房号</th>
+              <th>等级</th>
+              <th>积分</th>
               <th>30天爽约</th>
               <th>当前状态</th>
               <th>信用记录</th>
@@ -116,11 +146,39 @@ export default function AdminUsers() {
                   <td>
                     <b>{u.name}</b>
                     <div style={{ fontSize: 11, color: "#6b7280" }}>
-                      #{u.id}
+                      #{u.id} · {u.phone} · {u.room_no || "无房号"}
                     </div>
                   </td>
-                  <td>{u.phone}</td>
-                  <td>{u.room_no || "-"}</td>
+                  <td>
+                    {u.level_name ? (
+                      <span
+                        className="badge"
+                        style={{
+                          background: u.level_color + "22",
+                          color: u.level_color,
+                          border: `1px solid ${u.level_color}55`,
+                        }}
+                      >
+                        {u.level_icon} {u.level_name}
+                      </span>
+                    ) : (
+                      <span className="badge badge-gray">未分级</span>
+                    )}
+                  </td>
+                  <td>
+                    <b
+                      style={{
+                        color:
+                          (u.credit_points || 0) >= 300
+                            ? "#d97706"
+                            : (u.credit_points || 0) < 0
+                              ? "#dc2626"
+                              : "#111827",
+                      }}
+                    >
+                      ⭐ {u.credit_points ?? 0}
+                    </b>
+                  </td>
                   <td>
                     <span className={`badge ${noShowBadge}`}>
                       {u.no_show_30} 次
@@ -137,21 +195,6 @@ export default function AdminUsers() {
                     {u.suspended ? (
                       <div>
                         <span className="badge badge-red">🚫 已封禁</span>
-                        <div
-                          style={{
-                            fontSize: 11,
-                            color: "#991b1b",
-                            marginTop: 3,
-                          }}
-                        >
-                          至{" "}
-                          {dayjs().add(14, "day").isBefore(dayjs("2099"))
-                            ? ""
-                            : ""}
-                          {""}
-                          <br />
-                          (到 {dayjs().add(14, "day").format("YYYY-MM-DD")})
-                        </div>
                       </div>
                     ) : (
                       <span className="badge badge-green">✅ 正常</span>
@@ -166,21 +209,29 @@ export default function AdminUsers() {
                     </button>
                   </td>
                   <td>
-                    {u.suspended ? (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                       <button
                         className="btn btn-outline btn-sm"
-                        onClick={() => doUnsuspend(u)}
+                        onClick={() => openAdjust(u)}
                       >
-                        解除封禁
+                        ± 调积分
                       </button>
-                    ) : (
-                      <button
-                        className="btn btn-danger btn-sm"
-                        onClick={() => openSuspend(u)}
-                      >
-                        手动封禁
-                      </button>
-                    )}
+                      {u.suspended ? (
+                        <button
+                          className="btn btn-outline btn-sm"
+                          onClick={() => doUnsuspend(u)}
+                        >
+                          解除封禁
+                        </button>
+                      ) : (
+                        <button
+                          className="btn btn-danger btn-sm"
+                          onClick={() => openSuspend(u)}
+                        >
+                          手动封禁
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               );
@@ -242,6 +293,57 @@ export default function AdminUsers() {
         </div>
       )}
 
+      {adjustModal && (
+        <div
+          className="modal-mask"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setAdjustModal(null);
+          }}
+        >
+          <div className="modal-box">
+            <h3>调整积分 — {adjustModal.name}</h3>
+            <div style={{ marginBottom: 12, fontSize: 13, color: "#6b7280" }}>
+              当前积分：<b>⭐ {adjustModal.credit_points ?? 0}</b>
+            </div>
+            <div className="modal-row">
+              <div>
+                <label className="label">调整分值（正数奖励，负数处罚）</label>
+                <input
+                  type="number"
+                  className="input"
+                  value={adjustPoints}
+                  onChange={(e) => setAdjustPoints(Number(e.target.value))}
+                  placeholder="如 +10 或 -5"
+                />
+              </div>
+              <div>
+                <label className="label">调整原因</label>
+                <input
+                  className="input"
+                  value={adjustReason}
+                  onChange={(e) => setAdjustReason(e.target.value)}
+                  placeholder="请输入原因，将记入信用记录"
+                />
+              </div>
+              <div className="alert alert-info" style={{ margin: 0 }}>
+                💡 积分调整后系统会自动根据等级规则重新计算该住户的当前等级。
+              </div>
+            </div>
+            <div className="modal-actions">
+              <button
+                className="btn btn-outline"
+                onClick={() => setAdjustModal(null)}
+              >
+                取消
+              </button>
+              <button className="btn btn-primary" onClick={doAdjust}>
+                确认调整
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {viewLogsOf && (
         <div
           className="modal-mask"
@@ -249,8 +351,51 @@ export default function AdminUsers() {
             if (e.target === e.currentTarget) setViewLogsOf(null);
           }}
         >
-          <div className="modal-box" style={{ maxWidth: 640 }}>
+          <div className="modal-box" style={{ maxWidth: 680 }}>
             <h3>信用记录 — {viewLogsOf.name}</h3>
+            {userCredit[viewLogsOf.id] && (
+              <div
+                style={{
+                  padding: "10px 14px",
+                  borderRadius: 10,
+                  background: userCredit[viewLogsOf.id].level?.color + "15",
+                  border: `1px solid ${userCredit[viewLogsOf.id].level?.color}44`,
+                  marginBottom: 14,
+                  display: "flex",
+                  gap: 12,
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                }}
+              >
+                <span style={{ fontSize: 24 }}>
+                  {userCredit[viewLogsOf.id].level?.icon}
+                </span>
+                <div>
+                  <b
+                    style={{
+                      color: userCredit[viewLogsOf.id].level?.color,
+                      fontSize: 15,
+                    }}
+                  >
+                    {userCredit[viewLogsOf.id].level?.name}
+                  </b>
+                  <div style={{ fontSize: 12, color: "#4b5563" }}>
+                    ⭐ {userCredit[viewLogsOf.id].points} 分
+                    {userCredit[viewLogsOf.id].next_level && (
+                      <>
+                        {" · 距下一级还差 "}
+                        <b>{userCredit[viewLogsOf.id].points_to_next}</b> 分
+                      </>
+                    )}
+                  </div>
+                </div>
+                <div
+                  style={{ marginLeft: "auto", fontSize: 12, color: "#6b7280" }}
+                >
+                  共 {userCredit[viewLogsOf.id].total_logs} 条变动记录
+                </div>
+              </div>
+            )}
             <table className="data">
               <thead>
                 <tr>

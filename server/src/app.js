@@ -7,11 +7,23 @@ const fs = require("fs");
 const db = require("./db");
 const {
   CATEGORIES,
+  POINT_RULES,
   ensureSlotsForDate,
   isSuspended,
   checkAndApplySuspension,
   promoteWaitlist,
   countNoShowRecent,
+  addCreditPoints,
+  recalculateUserLevel,
+  getUserLevel,
+  getAllLevels,
+  getLevelByKey,
+  updateLevel,
+  getUserCreditInfo,
+  countActiveBookings,
+  canBookNow,
+  getLevelDistribution,
+  getHighLevelByResource,
 } = require("./utils");
 
 const app = express();
@@ -36,7 +48,16 @@ app.get("/api/me", (req, res) => {
       "SELECT * FROM credit_logs WHERE user_id=? ORDER BY created_at DESC LIMIT 20",
     )
     .all(u.id);
-  res.json({ user: u, suspended, noShow30, creditLogs });
+  const credit = getUserCreditInfo(u.id);
+  const activeBookings = countActiveBookings(u.id);
+  res.json({
+    user: u,
+    suspended,
+    noShow30,
+    creditLogs,
+    credit,
+    activeBookings,
+  });
 });
 
 app.get("/api/users", (req, res) => {
@@ -44,11 +65,14 @@ app.get("/api/users", (req, res) => {
     .prepare(
       `
     SELECT u.*,
+      l.name level_name, l.icon level_icon, l.color level_color,
       (SELECT COUNT(*) FROM suspensions s WHERE s.user_id=u.id AND s.active=1
         AND s.start_date<=date('now','localtime') AND s.end_date>=date('now','localtime')) suspended,
       (SELECT COUNT(*) FROM bookings b WHERE b.user_id=u.id AND b.status='no_show'
         AND b.created_at>=datetime('now','localtime','-30 days')) no_show_30
-    FROM users u ORDER BY u.id
+    FROM users u
+    LEFT JOIN credit_levels l ON l.level_key = u.credit_level
+    ORDER BY u.id
   `,
     )
     .all();
@@ -234,6 +258,21 @@ app.post("/api/bookings", (req, res) => {
   if (r.status === "maintenance")
     return res.status(400).json({ error: "资源维护中，暂不可预约" });
 
+  let targetDate = start_date;
+  if (slot_id) {
+    const s = db
+      .prepare("SELECT slot_date FROM time_slots WHERE id=?")
+      .get(slot_id);
+    if (s) targetDate = s.slot_date;
+  }
+  const checkResult = canBookNow(
+    u.id,
+    targetDate || dayjs().format("YYYY-MM-DD"),
+  );
+  if (!checkResult.ok) {
+    return res.status(403).json({ error: checkResult.msg });
+  }
+
   const quantity = Math.max(1, Number(qty) || 1);
   const tx = db.transaction(() => {
     if (booking_type === "range" || r.category === "apartment") {
@@ -369,7 +408,19 @@ app.post("/api/bookings/:id/checkin", (req, res) => {
   db.prepare(
     `UPDATE bookings SET status='checked_in', checked_in_at=datetime('now','localtime') WHERE id=?`,
   ).run(b.id);
-  res.json({ ok: true });
+  const levelResult = addCreditPoints(
+    b.user_id,
+    POINT_RULES.CHECK_IN,
+    "reward",
+    "按时到场核销",
+    b.id,
+  );
+  res.json({
+    ok: true,
+    points_added: POINT_RULES.CHECK_IN,
+    level_changed: levelResult?.level_changed,
+    new_level: levelResult?.new_level,
+  });
 });
 
 app.post("/api/bookings/:id/noshow", (req, res) => {
@@ -382,9 +433,6 @@ app.post("/api/bookings/:id/noshow", (req, res) => {
     db.prepare(
       "UPDATE bookings SET status='no_show', no_show=1 WHERE id=?",
     ).run(b.id);
-    db.prepare(
-      "INSERT INTO credit_logs (user_id,type,reason,points,booking_id) VALUES (?,'penalty','预约未到场',-1,?)",
-    ).run(b.user_id, b.id);
     if (b.slot_id)
       db.prepare("UPDATE time_slots SET booked=MAX(0,booked-?) WHERE id=?").run(
         b.qty,
@@ -392,9 +440,22 @@ app.post("/api/bookings/:id/noshow", (req, res) => {
       );
   });
   tx();
+  const levelResult = addCreditPoints(
+    b.user_id,
+    POINT_RULES.NO_SHOW,
+    "penalty",
+    "预约未到场/爽约",
+    b.id,
+  );
   const suspendedNow = checkAndApplySuspension(b.user_id);
   if (b.slot_id) promoteWaitlist(b.slot_id);
-  res.json({ ok: true, suspendedNow });
+  res.json({
+    ok: true,
+    points_deducted: Math.abs(POINT_RULES.NO_SHOW),
+    suspendedNow,
+    level_changed: levelResult?.level_changed,
+    new_level: levelResult?.new_level,
+  });
 });
 
 app.post("/api/waitlist/:id/cancel", (req, res) => {
@@ -597,6 +658,86 @@ app.get("/api/stats/trend", (req, res) => {
 
 app.get("/api/meta/categories", (req, res) => {
   res.json(Object.entries(CATEGORIES).map(([k, v]) => ({ key: k, ...v })));
+});
+
+app.get("/api/credit/levels", (req, res) => {
+  const levels = getAllLevels();
+  res.json(levels);
+});
+
+app.get("/api/credit/levels/:key", (req, res) => {
+  const level = getLevelByKey(req.params.key);
+  if (!level) return res.status(404).json({ error: "等级不存在" });
+  res.json(level);
+});
+
+app.put("/api/credit/levels/:key", (req, res) => {
+  const u = currentUser(req);
+  if (!u.is_admin) return res.status(403).json({ error: "仅管理员可操作" });
+  const ok = updateLevel(req.params.key, req.body);
+  if (!ok) return res.status(400).json({ error: "更新失败" });
+  const usersAffected = db
+    .prepare("SELECT id FROM users WHERE is_admin=0")
+    .all()
+    .forEach((user) => recalculateUserLevel(user.id));
+  res.json({ ok: true });
+});
+
+app.post("/api/users/:id/adjust-credit", (req, res) => {
+  const admin = currentUser(req);
+  if (!admin.is_admin) return res.status(403).json({ error: "仅管理员可操作" });
+  const { points, reason } = req.body;
+  if (!points || isNaN(Number(points)))
+    return res.status(400).json({ error: "积分值非法" });
+  const userId = Number(req.params.id);
+  const type = Number(points) >= 0 ? "reward" : "penalty";
+  const levelResult = addCreditPoints(
+    userId,
+    Number(points),
+    type,
+    reason || (type === "reward" ? "管理员奖励" : "管理员处罚"),
+    null,
+  );
+  res.json({
+    ok: true,
+    points_adjusted: Number(points),
+    level_changed: levelResult?.level_changed,
+    new_level: levelResult?.new_level,
+  });
+});
+
+app.get("/api/users/:id/credit", (req, res) => {
+  const info = getUserCreditInfo(Number(req.params.id));
+  if (!info) return res.status(404).json({ error: "用户不存在" });
+  const logs = db
+    .prepare(
+      "SELECT * FROM credit_logs WHERE user_id=? ORDER BY created_at DESC LIMIT 50",
+    )
+    .all(Number(req.params.id));
+  res.json({ ...info, logs });
+});
+
+app.get("/api/stats/level-distribution", (req, res) => {
+  const dist = getLevelDistribution();
+  const total = dist.reduce((s, d) => s + d.user_count, 0) || 1;
+  const rows = dist.map((d) => ({
+    ...d,
+    percentage: Math.round((d.user_count / total) * 100),
+  }));
+  res.json({ total, distribution: rows });
+});
+
+app.get("/api/stats/high-level-by-resource", (req, res) => {
+  const rows = getHighLevelByResource().map((r) => ({
+    ...r,
+    category_label: CATEGORIES[r.category]?.label,
+    category_icon: CATEGORIES[r.category]?.icon,
+    high_level_ratio:
+      r.total_users > 0
+        ? Math.round((r.high_level_users / r.total_users) * 100)
+        : 0,
+  }));
+  res.json(rows);
 });
 
 const BUILD_DIR = path.join(__dirname, "..", "..", "client", "dist");

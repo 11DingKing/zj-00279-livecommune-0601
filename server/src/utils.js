@@ -1,6 +1,14 @@
 const dayjs = require("dayjs");
 const db = require("./db");
 
+const POINT_RULES = {
+  CHECK_IN: 5,
+  NO_SHOW: -20,
+  CANCEL_LATE: -3,
+  CANCEL_EARLY: 0,
+  ADMIN_ADJUST: 0,
+};
+
 const CATEGORIES = {
   apartment: { label: "智慧人才公寓", icon: "🏠", bookingType: "range" },
   sports: { label: "充气膜运动馆", icon: "🏀", bookingType: "slot" },
@@ -173,12 +181,188 @@ const promoteWaitlist = (
   }
 };
 
+const addCreditPoints = (userId, points, type, reason, bookingId = null) => {
+  const tx = db.transaction(() => {
+    db.prepare(
+      "INSERT INTO credit_logs (user_id,type,reason,points,booking_id) VALUES (?,?,?,?,?)",
+    ).run(userId, type, reason, points, bookingId);
+    db.prepare(
+      "UPDATE users SET credit_points = credit_points + ? WHERE id = ?",
+    ).run(points, userId);
+  });
+  tx();
+  return recalculateUserLevel(userId);
+};
+
+const recalculateUserLevel = (userId) => {
+  const user = db.prepare("SELECT * FROM users WHERE id=?").get(userId);
+  if (!user) return null;
+  const level = db
+    .prepare(
+      "SELECT * FROM credit_levels WHERE min_points <= ? AND max_points >= ? ORDER BY sort_order DESC LIMIT 1",
+    )
+    .get(user.credit_points, user.credit_points);
+  if (level && level.level_key !== user.credit_level) {
+    db.prepare("UPDATE users SET credit_level=? WHERE id=?").run(
+      level.level_key,
+      userId,
+    );
+    return {
+      ...user,
+      credit_level: level.level_key,
+      level_changed: true,
+      new_level: level,
+    };
+  }
+  return { ...user, level_changed: false, current_level: level };
+};
+
+const getUserLevel = (userId) => {
+  const user = db
+    .prepare("SELECT credit_level FROM users WHERE id=?")
+    .get(userId);
+  if (!user) return null;
+  return db
+    .prepare("SELECT * FROM credit_levels WHERE level_key=?")
+    .get(user.credit_level);
+};
+
+const getAllLevels = () => {
+  return db.prepare("SELECT * FROM credit_levels ORDER BY sort_order").all();
+};
+
+const getLevelByKey = (levelKey) => {
+  return db
+    .prepare("SELECT * FROM credit_levels WHERE level_key=?")
+    .get(levelKey);
+};
+
+const updateLevel = (levelKey, data) => {
+  const info = db
+    .prepare(
+      `UPDATE credit_levels SET name=?,min_points=?,max_points=?,color=?,icon=?,
+     booking_advance_days=?,max_concurrent_bookings=?,priority_weight=?,sort_order=?
+     WHERE level_key=?`,
+    )
+    .run(
+      data.name,
+      data.min_points,
+      data.max_points,
+      data.color,
+      data.icon,
+      data.booking_advance_days,
+      data.max_concurrent_bookings,
+      data.priority_weight,
+      data.sort_order,
+      levelKey,
+    );
+  return info.changes > 0;
+};
+
+const getUserCreditInfo = (userId) => {
+  const user = db
+    .prepare("SELECT credit_points, credit_level FROM users WHERE id=?")
+    .get(userId);
+  if (!user) return null;
+  const level = getLevelByKey(user.credit_level);
+  const nextLevel = db
+    .prepare(
+      "SELECT * FROM credit_levels WHERE sort_order > ? ORDER BY sort_order ASC LIMIT 1",
+    )
+    .get(level?.sort_order || 0);
+  const totalLogs = db
+    .prepare("SELECT COUNT(*) c FROM credit_logs WHERE user_id=?")
+    .get(userId).c;
+  return {
+    points: user.credit_points,
+    level_key: user.credit_level,
+    level,
+    next_level: nextLevel,
+    points_to_next: nextLevel ? nextLevel.min_points - user.credit_points : 0,
+    total_logs: totalLogs,
+  };
+};
+
+const countActiveBookings = (userId) => {
+  return db
+    .prepare(
+      "SELECT COUNT(*) c FROM bookings WHERE user_id=? AND status IN ('confirmed','checked_in')",
+    )
+    .get(userId).c;
+};
+
+const canBookNow = (userId, targetDate) => {
+  const level = getUserLevel(userId);
+  if (!level) return { ok: false, msg: "等级信息异常" };
+  if (level.max_concurrent_bookings <= 0) {
+    return { ok: false, msg: "当前等级无预约权限" };
+  }
+  const active = countActiveBookings(userId);
+  if (active >= level.max_concurrent_bookings) {
+    return {
+      ok: false,
+      msg: `当前等级最多同时预约 ${level.max_concurrent_bookings} 个时段，您已有 ${active} 个进行中的预约`,
+    };
+  }
+  const maxAdvance = level.booking_advance_days;
+  const target = dayjs(targetDate);
+  const latestBookable = dayjs().add(maxAdvance, "day");
+  if (target.isAfter(latestBookable, "day")) {
+    return {
+      ok: false,
+      msg: `当前等级最多可提前 ${maxAdvance} 天预约（最远至 ${latestBookable.format(
+        "YYYY-MM-DD",
+      )}）`,
+    };
+  }
+  return { ok: true, level };
+};
+
+const getLevelDistribution = () => {
+  return db
+    .prepare(
+      `SELECT l.level_key, l.name, l.icon, l.color, COUNT(u.id) user_count
+     FROM credit_levels l LEFT JOIN users u ON u.credit_level=l.level_key AND u.is_admin=0
+     GROUP BY l.level_key ORDER BY l.sort_order`,
+    )
+    .all();
+};
+
+const getHighLevelByResource = (
+  highLevelKeys = ["gold", "platinum", "diamond"],
+) => {
+  const placeholders = highLevelKeys.map(() => "?").join(",");
+  return db
+    .prepare(
+      `SELECT r.id, r.name, r.category,
+       COUNT(DISTINCT b.user_id) total_users,
+       COUNT(DISTINCT CASE WHEN u.credit_level IN (${placeholders}) THEN b.user_id END) high_level_users
+     FROM resources r
+     LEFT JOIN bookings b ON b.resource_id=r.id AND b.status IN ('confirmed','checked_in','no_show')
+     LEFT JOIN users u ON u.id=b.user_id
+     GROUP BY r.id ORDER BY r.id`,
+    )
+    .all(...highLevelKeys);
+};
+
 module.exports = {
   CATEGORIES,
+  POINT_RULES,
   genSlots,
   ensureSlotsForDate,
   isSuspended,
   countNoShowRecent,
   checkAndApplySuspension,
   promoteWaitlist,
+  addCreditPoints,
+  recalculateUserLevel,
+  getUserLevel,
+  getAllLevels,
+  getLevelByKey,
+  updateLevel,
+  getUserCreditInfo,
+  countActiveBookings,
+  canBookNow,
+  getLevelDistribution,
+  getHighLevelByResource,
 };

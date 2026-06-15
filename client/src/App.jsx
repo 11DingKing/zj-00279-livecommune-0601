@@ -95,6 +95,14 @@ export default function App() {
                 >
                   📋 我的预约
                 </NavLink>
+                <NavLink
+                  to="/credit"
+                  className={({ isActive }) =>
+                    `nav-link ${isActive ? "active" : ""}`
+                  }
+                >
+                  ⭐ 信用积分
+                </NavLink>
                 {me?.user?.is_admin && (
                   <NavLink
                     to="/admin/stats"
@@ -118,6 +126,14 @@ export default function App() {
                   }
                 >
                   📊 数据看板
+                </NavLink>
+                <NavLink
+                  to="/admin/levels"
+                  className={({ isActive }) =>
+                    `nav-link ${isActive ? "active" : ""}`
+                  }
+                >
+                  🏅 等级权益
                 </NavLink>
                 <NavLink
                   to="/admin/resources"
@@ -146,7 +162,6 @@ export default function App() {
               </nav>
             )}
             <div className="user-switch">
-              👤
               <select value={me?.user?.id || getUid()} onChange={changeUid}>
                 {users.map((u) => (
                   <option key={u.id} value={u.id}>
@@ -156,6 +171,23 @@ export default function App() {
                   </option>
                 ))}
               </select>
+              {me?.credit?.level && (
+                <span
+                  className="badge"
+                  style={{
+                    background: me.credit.level.color + "22",
+                    color: me.credit.level.color,
+                    border: `1px solid ${me.credit.level.color}44`,
+                  }}
+                >
+                  {me.credit.level.icon} {me.credit.level.name}
+                </span>
+              )}
+              {me?.credit && (
+                <span className="badge badge-blue">
+                  ⭐ {me.credit.points} 分
+                </span>
+              )}
               {me?.suspended && <span className="badge badge-red">已封禁</span>}
               {!me?.suspended && me?.noShow30 > 0 && (
                 <span className="badge badge-yellow">
